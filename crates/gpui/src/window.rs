@@ -882,6 +882,8 @@ pub(crate) struct Frame {
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector_hitboxes: FxHashMap<HitboxId, crate::InspectorElementId>,
     tab_stops: TabStopMap,
+    /// The scale applied to primitives as they are inserted, while an element with one paints.
+    element_scale: Option<crate::scene::SceneScale>,
 }
 
 #[cfg(test)]
@@ -997,6 +999,10 @@ impl Frame {
 
     #[inline]
     pub(crate) fn insert_primitive(&mut self, primitive: impl Into<crate::scene::Primitive>) {
+        let mut primitive = primitive.into();
+        if let Some(scale) = &self.element_scale {
+            primitive.scale(scale);
+        }
         if self.records.is_at_root() {
             self.scene.insert_primitive(primitive);
         } else {
@@ -1007,9 +1013,17 @@ impl Frame {
     #[inline]
     pub(crate) fn insert_animated_sprite(
         &mut self,
-        sprite: MonochromeSprite,
+        mut sprite: MonochromeSprite,
         animation: SpriteAnimation,
     ) {
+        if let Some(scale) = &self.element_scale {
+            let mut primitive = crate::scene::Primitive::MonochromeSprite(sprite);
+            primitive.scale(scale);
+            let crate::scene::Primitive::MonochromeSprite(scaled) = primitive else {
+                unreachable!()
+            };
+            sprite = scaled;
+        }
         if self.records.is_at_root() {
             self.scene.insert_animated_sprite(sprite, animation);
         } else {
@@ -1045,6 +1059,7 @@ impl Frame {
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector_hitboxes: FxHashMap::default(),
             tab_stops: TabStopMap::default(),
+            element_scale: None,
         }
     }
 
@@ -4827,6 +4842,31 @@ impl Window {
         self.element_opacity = previous_opacity * opacity;
         let result = f(self);
         self.element_opacity = previous_opacity;
+        result
+    }
+
+    /// Paints what `f` paints scaled by `factor` about `origin`, as CSS's `transform: scale()`
+    /// does: layout and hit testing are untouched. Paths, surfaces and native views do not
+    /// scale. This method should only be called as part of the paint phase of element drawing.
+    pub fn with_element_scale<R>(
+        &mut self,
+        scale: Option<(Point<Pixels>, f32)>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint();
+        let Some((origin, factor)) = scale.filter(|(_, f)| *f != 1.) else {
+            return f(self);
+        };
+        let outer = self.snapped_content_mask();
+        let mut scale =
+            crate::scene::SceneScale::about(origin.scale(self.scale_factor()), factor, outer);
+        let previous = self.rendered_frame.element_scale;
+        if let Some(prev) = previous {
+            scale = scale.within(prev);
+        }
+        self.rendered_frame.element_scale = Some(scale);
+        let result = f(self);
+        self.rendered_frame.element_scale = previous;
         result
     }
 

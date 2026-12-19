@@ -292,6 +292,14 @@ pub struct Style {
     /// The opacity of this element
     pub opacity: Option<f32>,
 
+    /// How much this element and its children are drawn scaled, about [`Self::scale_origin`],
+    /// without changing their layout.
+    pub scale: Option<f32>,
+
+    /// Where [`Self::scale`] scales about, as fractions of the element's width and height.
+    /// The centre when unset.
+    pub scale_origin: Option<Point<f32>>,
+
     /// The grid columns of this element
     /// Roughly equivalent to the Tailwind `grid-cols-<number>`
     pub grid_cols: Option<GridTemplate>,
@@ -718,6 +726,8 @@ impl Default for Style {
             text: TextStyleRefinement::default(),
             mouse_cursor: None,
             opacity: None,
+            scale: None,
+            scale_origin: None,
             grid_rows: None,
             grid_cols: None,
             grid_location: None,

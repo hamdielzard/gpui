@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, Corners, Edges, Hsla, Path, PathCurve, PathTile,
-    Pixels, Point, ScaledPixels, TimedTransformation, TransformationMatrix, path::PathTiles,
+    Pixels, Point, ScaledPixels, TimedTransformation, TransformationMatrix, path::PathTiles, point,
 };
 use smallvec::SmallVec;
 use std::{
@@ -74,6 +74,86 @@ struct Layer {
     /// Whether a native view was painted in the layer, which then can't be
     /// drawn as one: what was painted after the view has to cover it.
     has_native_view: bool,
+}
+
+/// A uniform scale about a point, applied to primitives as they are inserted: a point `p`
+/// lands at `p * factor + offset`, in device pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SceneScale {
+    pub(crate) factor: f32,
+    pub(crate) offset: Point<ScaledPixels>,
+    /// The content mask in force where the scale began. Masks equal to it are left as they
+    /// are, so the scaled content is not clipped by a shrunken copy of its surroundings.
+    pub(crate) outer: ContentMask<ScaledPixels>,
+}
+
+impl SceneScale {
+    /// Scales by `factor` about `origin`.
+    pub(crate) fn about(
+        origin: Point<ScaledPixels>,
+        factor: f32,
+        outer: ContentMask<ScaledPixels>,
+    ) -> Self {
+        Self {
+            factor,
+            offset: point(
+                ScaledPixels(origin.x.0 * (1. - factor)),
+                ScaledPixels(origin.y.0 * (1. - factor)),
+            ),
+            outer,
+        }
+    }
+
+    /// This scale applied inside `outer`: first this one, then `outer`.
+    pub(crate) fn within(self, outer: SceneScale) -> Self {
+        Self {
+            factor: self.factor * outer.factor,
+            offset: outer.point(self.offset),
+            outer: outer.outer,
+        }
+    }
+
+    fn len(&self, v: ScaledPixels) -> ScaledPixels {
+        ScaledPixels(v.0 * self.factor)
+    }
+
+    fn point(&self, p: Point<ScaledPixels>) -> Point<ScaledPixels> {
+        point(
+            ScaledPixels(p.x.0 * self.factor + self.offset.x.0),
+            ScaledPixels(p.y.0 * self.factor + self.offset.y.0),
+        )
+    }
+
+    fn bounds(&self, b: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: self.point(b.origin),
+            size: b.size.map(|v| self.len(v)),
+        }
+    }
+
+    fn corners(&self, c: Corners<ScaledPixels>) -> Corners<ScaledPixels> {
+        c.map(|v| self.len(*v))
+    }
+
+    fn mask(&self, m: ContentMask<ScaledPixels>) -> ContentMask<ScaledPixels> {
+        if m == self.outer {
+            return m;
+        }
+        ContentMask {
+            bounds: self.bounds(m.bounds).intersect(&self.outer.bounds),
+        }
+    }
+
+    fn matrix(&self, m: TransformationMatrix) -> TransformationMatrix {
+        let f = self.factor;
+        TransformationMatrix {
+            rotation_scale: m.rotation_scale.map(|row| row.map(|v| v * f)),
+            translation: [
+                m.translation[0] * f + self.offset.x.0,
+                m.translation[1] * f + self.offset.y.0,
+            ],
+        }
+    }
 }
 
 #[derive(Default)]
@@ -667,6 +747,57 @@ pub enum Primitive {
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
     NativeView(PaintNativeView),
+}
+
+impl Primitive {
+    /// Scales this primitive by `s`. Paths, surfaces and native views stay as they are:
+    /// their pixels are not drawn from bounds alone.
+    pub(crate) fn scale(&mut self, s: &SceneScale) {
+        match self {
+            Primitive::Shadow(p) => {
+                p.bounds = s.bounds(p.bounds);
+                p.blur_radius = s.len(p.blur_radius);
+                p.corner_radii = s.corners(p.corner_radii);
+                p.content_mask = s.mask(p.content_mask);
+                p.shape_bounds = s.bounds(p.shape_bounds);
+                p.shape_corner_radii = s.corners(p.shape_corner_radii);
+            }
+            Primitive::Quad(p) => {
+                p.bounds = s.bounds(p.bounds);
+                p.content_mask = s.mask(p.content_mask);
+                p.corner_radii = s.corners(p.corner_radii);
+                p.border_widths = p.border_widths.map(|v| s.len(*v));
+            }
+            Primitive::Underline(p) => {
+                p.bounds = s.bounds(p.bounds);
+                p.content_mask = s.mask(p.content_mask);
+                p.thickness = s.len(p.thickness);
+                p.wave_thickness = s.len(p.wave_thickness);
+            }
+            Primitive::MonochromeSprite(p) => {
+                p.content_mask = s.mask(p.content_mask);
+                if p.transformation == TransformationMatrix::unit() {
+                    p.bounds = s.bounds(p.bounds);
+                } else {
+                    p.transformation = s.matrix(p.transformation);
+                }
+            }
+            Primitive::SubpixelSprite(p) => {
+                p.content_mask = s.mask(p.content_mask);
+                if p.transformation == TransformationMatrix::unit() {
+                    p.bounds = s.bounds(p.bounds);
+                } else {
+                    p.transformation = s.matrix(p.transformation);
+                }
+            }
+            Primitive::PolychromeSprite(p) => {
+                p.bounds = s.bounds(p.bounds);
+                p.content_mask = s.mask(p.content_mask);
+                p.corner_radii = s.corners(p.corner_radii);
+            }
+            Primitive::Path(_) | Primitive::Surface(_) | Primitive::NativeView(_) => {}
+        }
+    }
 }
 
 #[expect(missing_docs)]
@@ -1562,6 +1693,96 @@ mod tests {
         scene.insert_primitive(quad(5.));
         scene.pop_layer();
         assert_eq!(batch_labels(&mut scene), ["underlines (1)", "quads (1)"]);
+    }
+
+    fn sp(x: f32, y: f32) -> Point<ScaledPixels> {
+        point(ScaledPixels(x), ScaledPixels(y))
+    }
+
+    fn wide_mask() -> ContentMask<ScaledPixels> {
+        ContentMask {
+            bounds: Bounds {
+                origin: sp(0., 0.),
+                size: size(ScaledPixels(1000.), ScaledPixels(1000.)),
+            },
+        }
+    }
+
+    #[test]
+    fn a_scaled_quad_shrinks_about_the_origin_with_its_radii_and_borders() {
+        let s = SceneScale::about(sp(100., 100.), 0.5, wide_mask());
+        let mut p = Primitive::Quad(Quad {
+            bounds: Bounds {
+                origin: sp(60., 80.),
+                size: size(ScaledPixels(80.), ScaledPixels(40.)),
+            },
+            content_mask: wide_mask(),
+            corner_radii: Corners::all(ScaledPixels(8.)),
+            border_widths: Edges::all(ScaledPixels(2.)),
+            ..Default::default()
+        });
+        p.scale(&s);
+        let Primitive::Quad(q) = p else { panic!() };
+        assert_eq!(q.bounds.origin, sp(80., 90.));
+        assert_eq!(q.bounds.size, size(ScaledPixels(40.), ScaledPixels(20.)));
+        assert_eq!(q.corner_radii.top_left, ScaledPixels(4.));
+        assert_eq!(q.border_widths.left, ScaledPixels(1.));
+        assert_eq!(q.content_mask, wide_mask(), "the outer mask is left whole");
+    }
+
+    #[test]
+    fn an_inner_mask_scales_and_stays_within_the_outer_one() {
+        let s = SceneScale::about(sp(0., 0.), 2., wide_mask());
+        let mut p = Primitive::Quad(quad(400.));
+        p.scale(&s);
+        let Primitive::Quad(q) = p else { panic!() };
+        assert_eq!(q.content_mask.bounds.origin, sp(800., 0.));
+        assert_eq!(q.content_mask.bounds.size.width, ScaledPixels(20.));
+    }
+
+    #[test]
+    fn nested_scales_compose() {
+        let outer = SceneScale::about(sp(100., 0.), 0.5, wide_mask());
+        let inner = SceneScale::about(sp(200., 0.), 0.5, wide_mask()).within(outer);
+        let mut p = Primitive::Quad(quad(300.));
+        p.scale(&inner);
+        let Primitive::Quad(q) = p else { panic!() };
+        // 300 about 200 by a half is 250, then about 100 by a half is 175.
+        assert_eq!(q.bounds.origin.x, ScaledPixels(175.));
+        assert_eq!(q.bounds.size.width, ScaledPixels(2.5));
+    }
+
+    #[test]
+    fn a_transformed_sprite_composes_its_matrix_and_keeps_its_bounds() {
+        let s = SceneScale::about(sp(10., 10.), 0.5, wide_mask());
+        let rotated = TransformationMatrix::unit().rotate(crate::radians(1.));
+        let mut p = Primitive::MonochromeSprite(MonochromeSprite {
+            order: 0,
+            animation: Default::default(),
+            tile: AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: 0,
+                    kind: crate::AtlasTextureKind::Monochrome,
+                },
+                tile_id: crate::TileId(0),
+                padding: 0,
+                bounds: Default::default(),
+            },
+            bounds: square(0.),
+            content_mask: wide_mask(),
+            color: Hsla::default(),
+            transformation: rotated,
+        });
+        p.scale(&s);
+        let Primitive::MonochromeSprite(m) = p else {
+            panic!()
+        };
+        assert_eq!(m.bounds, square(0.));
+        assert_eq!(m.transformation.translation, [5., 5.]);
+        assert!(
+            (m.transformation.rotation_scale[0][0] - rotated.rotation_scale[0][0] * 0.5).abs()
+                < 1e-6
+        );
     }
 
     #[test]

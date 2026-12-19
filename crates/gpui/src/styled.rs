@@ -775,6 +775,20 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Draws this element and its children scaled by `factor`, without changing their layout,
+    /// as CSS's `transform: scale()` does.
+    fn scale(mut self, factor: f32) -> Self {
+        self.style().scale = Some(factor);
+        self
+    }
+
+    /// Sets where [`Self::scale`] scales about, as fractions of the element's width and
+    /// height: `(0., 0.)` is the top left corner, `(0.5, 0.5)` the centre.
+    fn scale_origin(mut self, x: f32, y: f32) -> Self {
+        self.style().scale_origin = Some(crate::point(x, y));
+        self
+    }
+
     /// Sets the grid columns of this element.
     fn grid_cols(mut self, cols: u16) -> Self {
         self.style().grid_cols = Some(GridTemplate {
